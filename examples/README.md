@@ -18,7 +18,7 @@ mypaas accepts.
 
 | Example | Shows | Key settings |
 | --- | --- | --- |
-| [static-site](static-site) | Static files with nginx; two domains; never mixing old and new assets | `scale=2 safe`, `readonly`, two `url` lines |
+| [static-site](static-site) | Static files with nginx; a canonical domain with `www` redirecting to it; never mixing old and new assets | `scale=2 safe`, `readonly`, `redirect` |
 | [python-web](python-web) | A web app with zero-downtime deploys, a secret, and the same app under a path on another domain | `scale=3 roll`, `healthcheck`, `env=API_TOKEN`, `url=https://example.com/api` |
 | [sqlite-app](sqlite-app) | Data in SQLite on a named volume, with a single writer | `scale=0` (stop first), `volume=data:/data` |
 | [staging-prod](staging-prod) | Staging and production from one project, as two independent services | `Dockerfile.staging`, `Dockerfile.prod`, separate service names |

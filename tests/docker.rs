@@ -412,12 +412,22 @@ impl Router {
 
     /// GET through Traefik; returns the status code.
     fn get(&self, host: &str, path: &str) -> u16 {
+        self.request("GET", host, path).0
+    }
+
+    /// A request through Traefik; returns the status code and the `Location`.
+    fn request(&self, method: &str, host: &str, path: &str) -> (u16, Option<String>) {
         use std::io::Read;
         let mut s = std::net::TcpStream::connect(("127.0.0.1", self.web_port)).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         let mut buf = String::new();
         let _ = s.read_to_string(&mut buf);
-        buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+        let code = buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let location = buf
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()));
+        (code, location)
     }
 }
 
@@ -492,4 +502,41 @@ fn traffic_stats_match_the_requests_sent() {
     for forbidden in ["127.0.0.1", "/missing", "cgi-bin", "ClientHost", "RequestPath", "User-Agent"] {
         assert!(!log.contains(forbidden), "the access log must not contain {forbidden:?}");
     }
+}
+
+/// Redirect hosts answer with a permanent redirect to the first url, keeping
+/// path and query, and never reach the container.
+#[test]
+#[ignore = "needs docker and the traefik:v3.7.17 image"]
+fn redirect_domains_point_to_the_canonical_url() {
+    let env = Env::new(&[]);
+    let svc = env.svc("canon");
+    let host = format!("{svc}.test.local");
+    let alias = format!("www-{svc}.test.local");
+    let conf = format!("# mypaas.port=8080\n# mypaas.url=http://{host}\n# mypaas.redirect=http://{alias}");
+    let router = Router::start(&env);
+    let (code, out) = env.push(&env.project("canon", &conf, &serve("ok")));
+    assert_eq!(code, 0, "{out:?}");
+    assert!(out.iter().any(|l| l.contains(&format!("redirecting http://{alias} to http://{host}"))), "{out:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while router.get(&host, "/") != 200 {
+        assert!(Instant::now() < deadline, "traefik never routed to the service");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (code, location) = loop {
+        let r = router.request("GET", &alias, "/a/b?c=1");
+        if r.0 != 404 {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "traefik never routed the redirect host");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(code, 301);
+    assert_eq!(location.as_deref(), Some(format!("http://{host}/a/b?c=1").as_str()));
+    assert_eq!(router.request("POST", &alias, "/form"), (308, Some(format!("http://{host}/form"))));
+
+    let status: serde_json::Value = serde_json::from_slice(&env.client(&["--json", "status", &svc]).stdout).unwrap();
+    assert_eq!(status["redirects"], serde_json::json!([format!("http://{alias}")]));
 }

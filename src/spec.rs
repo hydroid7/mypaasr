@@ -17,6 +17,10 @@ pub const MAX_URL_PATH: usize = 128;
 pub struct ServiceSpec {
     pub service: String,
     pub urls: Vec<ServiceUrl>,
+    /// Hosts that permanently redirect to the first url. Missing in records
+    /// written before redirects existed.
+    #[serde(default)]
+    pub redirects: Vec<ServiceUrl>,
     pub port: u16,
     pub volumes: Vec<Volume>,
     pub env: Vec<EnvVar>,
@@ -99,6 +103,16 @@ impl ServiceUrl {
 }
 
 impl ServiceSpec {
+    /// The URL that redirects point to: the first `mypaas.url`.
+    pub fn canonical(&self) -> Option<&ServiceUrl> {
+        self.urls.first()
+    }
+
+    /// Every URL that Traefik routes to this service, served or redirected.
+    pub fn routes(&self) -> impl Iterator<Item = &ServiceUrl> {
+        self.urls.iter().chain(&self.redirects)
+    }
+
     /// Features that need the `admin` scope, described for an error message.
     pub fn privileged_features(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -134,6 +148,7 @@ fn config_line(line: &str) -> Option<&str> {
 pub fn parse_spec(text: &str) -> Result<ServiceSpec> {
     let mut service = None;
     let mut urls = Vec::new();
+    let mut redirects: Vec<ServiceUrl> = Vec::new();
     let mut port = None;
     let mut volumes = Vec::new();
     let mut env: Vec<EnvVar> = Vec::new();
@@ -165,6 +180,15 @@ pub fn parse_spec(text: &str) -> Result<ServiceSpec> {
                 service = Some(parse_service_name(value).with_context(ctx)?);
             }
             "url" => urls.push(parse_url(value).with_context(ctx)?),
+            "redirect" => {
+                let r = parse_redirect(value).with_context(ctx)?;
+                // https:// also routes plain http for its host, so one host,
+                // one redirect.
+                if redirects.iter().any(|o| o.host == r.host) {
+                    bail!("{}: redirect host {} given more than once", ctx(), r.host);
+                }
+                redirects.push(r);
+            }
             "port" => {
                 once(port.is_some())?;
                 port = Some(parse_port(value).with_context(ctx)?);
@@ -229,10 +253,20 @@ pub fn parse_spec(text: &str) -> Result<ServiceSpec> {
     if rules.windows(2).any(|w| w[0] == w[1]) {
         bail!("the same url is given twice");
     }
+    if let Some(r) = redirects.first()
+        && urls.is_empty()
+    {
+        bail!("redirect {} needs a `# mypaas.url=` line: redirects go to the first url", r.to_url());
+    }
+    // A served host already has routers on both entrypoints for its Host rule.
+    if let Some(r) = redirects.iter().find(|r| urls.iter().any(|u| u.host == r.host)) {
+        bail!("redirect {} uses a host that this service also serves as a url", r.to_url());
+    }
 
     Ok(ServiceSpec {
         service,
         urls,
+        redirects,
         port: port.unwrap_or(80),
         volumes,
         env,
@@ -325,6 +359,15 @@ fn parse_url(s: &str) -> Result<ServiceUrl> {
         bail!("invalid path {path:?} in url: use letters, digits and - _ . ~ /");
     }
     Ok(ServiceUrl { https, host: host.to_string(), path: path.to_string() })
+}
+
+/// A redirect moves a whole host, so it takes no path.
+fn parse_redirect(s: &str) -> Result<ServiceUrl> {
+    let u = parse_url(s)?;
+    if !u.path.is_empty() {
+        bail!("redirect {s:?} must not have a path: a redirect covers the whole host");
+    }
+    Ok(u)
 }
 
 pub fn is_valid_host(host: &str) -> bool {
@@ -505,6 +548,48 @@ fn parse_capability(s: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_point_to_the_first_url() {
+        let s = parse_spec(
+            "# mypaas.service=site\n# mypaas.url=https://example.com\n# mypaas.url=https://example.com/blog\n\
+             # mypaas.redirect=https://www.example.com/\n# mypaas.redirect=http://example.org\n",
+        )
+        .unwrap();
+        assert_eq!(s.canonical().unwrap().to_url(), "https://example.com");
+        let r: Vec<String> = s.redirects.iter().map(|u| u.to_url()).collect();
+        assert_eq!(r, ["https://www.example.com", "http://example.org"]);
+        assert_eq!(s.routes().count(), 4);
+    }
+
+    #[test]
+    fn a_redirect_needs_a_url() {
+        let err = parse_spec("# mypaas.service=site\n# mypaas.redirect=https://www.example.com\n").unwrap_err();
+        assert!(format!("{err:#}").contains("first url"), "{err:#}");
+    }
+
+    #[test]
+    fn redirects_take_no_path() {
+        let df = "# mypaas.service=site\n# mypaas.url=https://example.com\n# mypaas.redirect=https://www.example.com/x\n";
+        assert!(parse_spec(df).is_err());
+    }
+
+    #[test]
+    fn a_redirect_cannot_reuse_a_served_host() {
+        let base = "# mypaas.service=site\n# mypaas.url=https://example.com/shop\n";
+        assert!(parse_spec(&format!("{base}# mypaas.redirect=http://example.com\n")).is_err());
+        assert!(parse_spec(&format!("{base}# mypaas.redirect=https://example.com\n")).is_err());
+        let twice = format!("{base}# mypaas.redirect=https://www.example.com\n# mypaas.redirect=http://www.example.com\n");
+        assert!(parse_spec(&twice).is_err());
+    }
+
+    #[test]
+    fn old_records_without_redirects_still_load() {
+        let mut v = serde_json::to_value(parse_spec("# mypaas.service=site\n# mypaas.url=https://example.com\n").unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("redirects");
+        let spec: ServiceSpec = serde_json::from_value(v).unwrap();
+        assert!(spec.redirects.is_empty());
+    }
 
     #[test]
     fn minimal_and_defaults() {

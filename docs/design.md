@@ -316,6 +316,7 @@ argument, a label or a path.
 | --- | --- | --- |
 | `service` | Name and identity of the service; a deploy replaces the service of that name. Required. | |
 | `url` | `http(s)://host[/path]`, repeatable. Without one the service has no public route. | |
+| `redirect` | `http(s)://host`, repeatable: a permanent redirect to the first `url`, path and query kept. Needs a `url`. | |
 | `port` | Port the process listens on in the container | `80` |
 | `volume` | `name:/path[:ro]` or `/host/path:/path[:ro]`, repeatable | |
 | `env` | `KEY=value`, or `KEY` alone to take the value from the service's secrets | |
@@ -331,7 +332,7 @@ Dockerfiles with different names in one repository, for example
 `Dockerfile.staging` and `Dockerfile.prod`, are two independent services.
 
 **Examples.** [examples/](../examples/README.md) holds one complete service per
-pattern: static files (`safe`), a stateless app (`roll` with a healthcheck),
+pattern: static files (`safe`, with a `www` redirect), a stateless app (`roll` with a healthcheck),
 SQLite (stop first), staging and production from one project, a multi-stage
 build, an internal service with a worker, a shared Postgres, and two LAN
 services (a static page and an editable start page). A unit test
@@ -484,6 +485,40 @@ traefik.http.routers.shop-example-com-https-redirect.middlewares=https-redirect@
   service. URL paths are at most 128 characters.
 - URLs on the admin domain are refused, even for `admin`: a route there could
   intercept API requests, tickets and secret values.
+**Labels for redirects**
+
+`# mypaas.redirect=` names a host that answers with a permanent redirect to the
+service's canonical URL, its first `url`. One middleware per service does the
+redirect, and each redirect host gets its own routers:
+
+```
+traefik.http.middlewares.site-canonical.redirectregex.regex=^https?://[^/]+(.*)$
+traefik.http.middlewares.site-canonical.redirectregex.replacement=https://example.com${1}
+traefik.http.middlewares.site-canonical.redirectregex.permanent=true
+traefik.http.routers.www-example-com-canonical.rule=Host(`www.example.com`)
+traefik.http.routers.www-example-com-canonical.entrypoints=web-secure
+traefik.http.routers.www-example-com-canonical.tls.certresolver=default
+traefik.http.routers.www-example-com-canonical.tls.options=intermediate@file
+traefik.http.routers.www-example-com-canonical.middlewares=hsts-header@file,site-canonical
+traefik.http.routers.www-example-com-canonical-http.rule=Host(`www.example.com`)
+traefik.http.routers.www-example-com-canonical-http.entrypoints=web
+traefik.http.routers.www-example-com-canonical-http.middlewares=site-canonical
+```
+
+- Every redirect router also names the service's own Traefik service, because
+  Traefik requires one; the request never reaches it.
+- The regex does not repeat the host, because only redirect routers use the
+  middleware and each matches one exact `Host`. Path and query are kept.
+  Traefik answers `301` for GET and HEAD and `308` for other methods.
+- An `https://` redirect gets a TLS router with a certificate and HSTS, and a
+  `web` router that goes straight to the canonical URL instead of first to
+  HTTPS on the same host. An `http://` redirect gets the `web` router only.
+- A redirect takes no path, needs a `url`, may not reuse a host the service
+  serves, and is checked like a `url` against other services, the admin
+  domain and, in LAN mode, the `.local` rules. A `.local` redirect is
+  announced over mDNS like a `.local` url.
+- Records written before redirects existed load with no redirects.
+
 - Only mypaas sets these labels. Docker copies an image's `LABEL`s onto its
   containers, so the deploy refuses an image with any label starting with
   `traefik.` or `mypaas.`; otherwise a Dockerfile could route any domain to
@@ -825,6 +860,14 @@ Each entry: what was decided, and why.
 - **Empty volumes are chowned, full ones are not.** Handing a new volume to the
   image's user makes non-root images work out of the box; a recursive chown of
   existing data is left to a person.
+- **Redirects go to the first `url`, never to a free target.** A
+  `redirect=from to` form would let a deploy key turn a host into an open
+  redirect to any site; naming only the source keeps the target inside the
+  service's own routes and the syntax to one value. Redirects cover whole
+  hosts (the use is domain variants, not moved pages) and are always
+  permanent, since the canonical name is what search engines should index.
+  The `web` router of an `https://` redirect goes straight to the canonical
+  URL, so a visitor makes one hop instead of two.
 
 **Deploys**
 

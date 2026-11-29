@@ -112,7 +112,7 @@ image on the server and streams the build and deploy log back. The last line is
 ## Configuring a service
 
 [examples/](examples/README.md) has complete services to start from: a static
-site, a web app with zero-downtime deploys, SQLite on a volume, staging and
+site with a `www` redirect, a web app with zero-downtime deploys, SQLite on a volume, staging and
 production from one project, a multi-stage Go build, a Redis worker and a
 shared Postgres.
 
@@ -124,6 +124,7 @@ A service is one Dockerfile. A line counts as configuration when it starts with
 | --- | --- | --- |
 | `service` | Name of the service; a deploy replaces the service with this name. Required. | |
 | `url` | `http(s)://host[/path]`, repeatable. Without one the service is internal. | |
+| `redirect` | `http(s)://host`, repeatable: a permanent redirect to the first `url`; see [Several domain names](#several-domain-names) | |
 | `port` | Port the process listens on inside the container | `80` |
 | `volume` | `name:/path[:ro]` or `/host/path:/path[:ro]`, repeatable | |
 | `env` | `KEY=value`, or `KEY` alone to take the value from the service's secrets | |
@@ -133,6 +134,33 @@ A service is one Dockerfile. A line counts as configuration when it starts with
 | `network` | Shared network to join, created if missing, repeatable; see [Shared networks](#shared-networks) | |
 | `readonly` | `true` mounts the root filesystem read-only, with a tmpfs on `/tmp` | `false` |
 | `cap_add` | Linux capabilities to add back; needs `admin` | |
+
+### Several domain names
+
+A site is often reachable as `example.com` and `www.example.com`, or under an
+old domain. Serving the same pages on each splits search rankings and cookies.
+List the canonical address as the first `url` and the other names as
+`redirect`:
+
+```dockerfile
+# mypaas.service=site
+# mypaas.url=https://example.com
+# mypaas.redirect=https://www.example.com
+# mypaas.redirect=http://example.org
+```
+
+A request to a redirect host gets a permanent redirect to the first `url`,
+with path and query kept: `http://www.example.com/a?b=1` goes to
+`https://example.com/a?b=1` in one hop. GET and HEAD get `301`, other methods
+`308`, so a form post stays a post. An `https://` redirect gets its own
+certificate and HSTS header, so use it when browsers may already know the name
+over HTTPS; an `http://` redirect answers on port 80 only.
+
+A redirect covers a whole host, so it takes no path. It needs at least one
+`url`, and it may not use a host that the service also serves. Like a `url`, it
+fails the deploy when another service already routes that host or when it is
+the admin domain. The target is always the service's own first `url`, so a
+redirect cannot point at somebody else's site.
 
 ### Several instances of one project
 

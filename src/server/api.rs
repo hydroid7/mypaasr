@@ -71,8 +71,7 @@ async fn health(spec: &ServiceSpec, containers: &[&ContainerInfo]) -> &'static s
 /// or the service has no LAN URL, so the JSON stays as it was.
 fn lan_states(spec: &ServiceSpec, states: Option<&lan::LanState>) -> BTreeMap<String, String> {
     let Some(states) = states else { return BTreeMap::new() };
-    spec.urls
-        .iter()
+    spec.routes()
         .filter(|u| lan::is_lan_host(&u.host))
         .filter_map(|u| states.hosts.get(&u.host).map(|h| (u.host.clone(), h.label())))
         .collect()
@@ -132,6 +131,7 @@ pub async fn list_services(paths: &Paths, stats: &std::sync::Mutex<StatsStore>) 
                 "cpu_percent": u.cpu_percent,
                 "mem_bytes": u.mem_bytes,
                 "urls": rec.spec.urls.iter().map(|u| u.to_url()).collect::<Vec<_>>(),
+                "redirects": rec.spec.redirects.iter().map(|u| u.to_url()).collect::<Vec<_>>(),
                 "deploy_id": rec.deploy_id,
                 "deployed_at": rec.time,
                 "deployed_by": rec.key_name,
@@ -221,6 +221,7 @@ pub async fn status(paths: &Paths, service: &str) -> Result<Option<Value>> {
     Ok(Some(with_lan(json!({
         "service": service,
         "urls": spec.urls.iter().map(|u| u.to_url()).collect::<Vec<_>>(),
+        "redirects": spec.redirects.iter().map(|u| u.to_url()).collect::<Vec<_>>(),
         "port": spec.port,
         "scale": spec.scale,
         "strategy": spec.strategy,

@@ -36,7 +36,7 @@ pub fn check_urls(spec: &ServiceSpec, cfg: &ServerConfig) -> Result<Vec<String>>
         return Ok(warnings);
     }
     let server = server_name();
-    for u in spec.urls.iter().filter(|u| is_lan_host(&u.host)) {
+    for u in spec.routes().filter(|u| is_lan_host(&u.host)) {
         if u.https {
             // Traefik would ask Let's Encrypt for a certificate that can never be
             // issued, and sniStrict would then refuse every handshake.
@@ -70,7 +70,7 @@ pub fn desired_hosts(paths: &Paths, cfg: &ServerConfig) -> BTreeSet<String> {
     let Ok(entries) = std::fs::read_dir(paths.services_dir()) else { return hosts };
     for entry in entries.flatten() {
         let Ok(Some(rec)) = read_record(&entry.path().join("current.json")) else { continue };
-        for u in &rec.spec.urls {
+        for u in rec.spec.routes() {
             // Deploy refuses these, but a record written before LAN mode was
             // switched on was never checked.
             if is_lan_host(&u.host) && !u.https && u.host != cfg.domain {
@@ -142,6 +142,19 @@ mod tests {
         let err = check_urls(&spec("shop", &["https://shop.local"]), &enabled()).unwrap_err();
         assert!(err.to_string().contains("certificate"));
         assert!(check_urls(&spec("shop", &["http://shop.local", "https://shop.example.com"]), &enabled()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redirect_hosts_are_checked_and_announced() {
+        let mut s = spec("shop", &["http://shop.local"]);
+        s.redirects = vec![url("https://www-shop.local")];
+        assert!(check_urls(&s, &enabled()).unwrap_err().to_string().contains("certificate"));
+        s.redirects = vec![url("http://www-shop.local")];
+        assert!(check_urls(&s, &enabled()).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { root: dir.path().to_path_buf() };
+        write(&paths, s);
+        assert!(desired_hosts(&paths, &enabled()).contains("www-shop.local"));
     }
 
     #[test]

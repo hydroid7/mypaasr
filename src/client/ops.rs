@@ -133,6 +133,9 @@ pub async fn status(remote: Option<&str>, service: &str, out: Output) -> Result<
     let health = v["health"].as_str().unwrap_or("?");
     row("service", v["service"].as_str().unwrap_or(service).to_string());
     row("urls", strs("urls"));
+    if v["redirects"].as_array().is_some_and(|r| !r.is_empty()) {
+        row("redirects", strs("redirects"));
+    }
     let lan = lan_lines(out, &v);
     if !lan.is_empty() {
         row("lan", lan.join("\n            "));

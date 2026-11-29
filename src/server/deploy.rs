@@ -144,6 +144,11 @@ pub async fn deploy_dir(
     for url in &spec.urls {
         say(progress, format!("serving {}", url.to_url()));
     }
+    if let Some(c) = spec.canonical() {
+        for r in &spec.redirects {
+            say(progress, format!("redirecting {} to {}", r.to_url(), c.to_url()));
+        }
+    }
     say(progress, format!("deployed {} ({deploy_id})", spec.service));
     Ok(())
 }
@@ -279,7 +284,7 @@ fn prepare(
 
     // The admin domain belongs to the daemon; a service route there could
     // intercept API requests, tickets and secret values.
-    if let Some(u) = spec.urls.iter().find(|u| !cfg.domain.is_empty() && u.host == cfg.domain) {
+    if let Some(u) = spec.routes().find(|u| !cfg.domain.is_empty() && u.host == cfg.domain) {
         bail!("url {} is on the admin domain, which is reserved for the mypaas API", u.to_url());
     }
     super::lan::check_urls(spec, cfg)?;
@@ -298,7 +303,7 @@ fn prepare(
 
 /// Fails if another service already routes the same rule or router name.
 fn check_url_conflicts(paths: &Paths, spec: &ServiceSpec) -> Result<()> {
-    let mut names: Vec<String> = spec.urls.iter().map(|u| u.router_name()).collect();
+    let mut names: Vec<String> = spec.routes().map(|u| u.router_name()).collect();
     names.sort();
     if names.windows(2).any(|w| w[0] == w[1]) {
         bail!("two urls of this service map to the same router name");
@@ -310,8 +315,8 @@ fn check_url_conflicts(paths: &Paths, spec: &ServiceSpec) -> Result<()> {
             continue;
         }
         let Ok(Some(rec)) = read_record(&entry.path().join("current.json")) else { continue };
-        for u in &spec.urls {
-            for o in &rec.spec.urls {
+        for u in spec.routes() {
+            for o in rec.spec.routes() {
                 if u.rule() == o.rule() || u.router_name() == o.router_name() {
                     bail!("url {} is already used by service {other}", u.to_url());
                 }
@@ -358,6 +363,38 @@ pub fn traefik_labels(spec: &ServiceSpec) -> Vec<String> {
             l.push(format!("{rr}.service={svc}"));
         } else {
             l.push(format!("{r}.entrypoints=web"));
+        }
+    }
+    if let Some(canonical) = spec.canonical()
+        && !spec.redirects.is_empty()
+    {
+        // Only the redirect routers use this middleware, and each matches one
+        // exact Host, so the regex need not repeat the host. Path and query are
+        // kept.
+        let mw = format!("{}-canonical", spec.service);
+        let m = format!("traefik.http.middlewares.{mw}.redirectregex");
+        l.push(format!("{m}.regex=^https?://[^/]+(.*)$"));
+        l.push(format!("{m}.replacement={}${{1}}", canonical.to_url()));
+        l.push(format!("{m}.permanent=true"));
+        for u in &spec.redirects {
+            let name = u.router_name();
+            let rule = u.rule();
+            if u.https {
+                let r = format!("traefik.http.routers.{name}-canonical");
+                l.push(format!("{r}.rule={rule}"));
+                l.push(format!("{r}.entrypoints=web-secure"));
+                l.push(format!("{r}.tls.certresolver=default"));
+                l.push(format!("{r}.tls.options=intermediate@file"));
+                l.push(format!("{r}.middlewares=hsts-header@file,{mw}"));
+                l.push(format!("{r}.service={svc}"));
+            }
+            // Plain http goes straight to the canonical URL, one hop instead of
+            // two through the https redirect.
+            let r = format!("traefik.http.routers.{name}-canonical-http");
+            l.push(format!("{r}.rule={rule}"));
+            l.push(format!("{r}.entrypoints=web"));
+            l.push(format!("{r}.middlewares={mw}"));
+            l.push(format!("{r}.service={svc}"));
         }
     }
     l
@@ -749,6 +786,43 @@ mod tests {
     }
 
     #[test]
+    fn labels_for_redirects() {
+        let spec = parse_spec(
+            "# mypaas.service=site\n# mypaas.url=https://example.com\n\
+             # mypaas.redirect=https://www.example.com\n# mypaas.redirect=http://example.org\n",
+        )
+        .unwrap();
+        let l = traefik_labels(&spec);
+        let expected = [
+            "traefik.http.middlewares.site-canonical.redirectregex.regex=^https?://[^/]+(.*)$",
+            "traefik.http.middlewares.site-canonical.redirectregex.replacement=https://example.com${1}",
+            "traefik.http.middlewares.site-canonical.redirectregex.permanent=true",
+            "traefik.http.routers.www-example-com-canonical.rule=Host(`www.example.com`)",
+            "traefik.http.routers.www-example-com-canonical.entrypoints=web-secure",
+            "traefik.http.routers.www-example-com-canonical.tls.certresolver=default",
+            "traefik.http.routers.www-example-com-canonical.tls.options=intermediate@file",
+            "traefik.http.routers.www-example-com-canonical.middlewares=hsts-header@file,site-canonical",
+            "traefik.http.routers.www-example-com-canonical.service=site-service",
+            "traefik.http.routers.www-example-com-canonical-http.rule=Host(`www.example.com`)",
+            "traefik.http.routers.www-example-com-canonical-http.entrypoints=web",
+            "traefik.http.routers.www-example-com-canonical-http.middlewares=site-canonical",
+            "traefik.http.routers.www-example-com-canonical-http.service=site-service",
+            "traefik.http.routers.example-org-canonical-http.rule=Host(`example.org`)",
+            "traefik.http.routers.example-org-canonical-http.entrypoints=web",
+            "traefik.http.routers.example-org-canonical-http.middlewares=site-canonical",
+            "traefik.http.routers.example-org-canonical-http.service=site-service",
+        ];
+        let canonical: Vec<&str> = l.iter().map(String::as_str).filter(|x| x.contains("canonical")).collect();
+        assert_eq!(canonical, expected);
+    }
+
+    #[test]
+    fn no_canonical_middleware_without_redirects() {
+        let spec = parse_spec("# mypaas.service=site\n# mypaas.url=https://example.com\n").unwrap();
+        assert!(!traefik_labels(&spec).iter().any(|x| x.contains("canonical") || x.contains("redirectregex")));
+    }
+
+    #[test]
     fn no_labels_without_url() {
         assert!(traefik_labels(&parse_spec("# mypaas.service=db\n").unwrap()).is_empty());
     }
@@ -782,6 +856,10 @@ mod tests {
             let err = prepare(&paths, &with_domain, &limits, &s, &admin).err().unwrap();
             assert!(format!("{err:#}").contains("admin domain"), "{err:#}");
         }
+        // A redirect would answer for the admin domain too.
+        let s = parse_spec("# mypaas.service=a\n# mypaas.url=https://a.com\n# mypaas.redirect=https://paas.example.com\n").unwrap();
+        let err = prepare(&paths, &with_domain, &limits, &s, &admin).err().unwrap();
+        assert!(format!("{err:#}").contains("admin domain"), "{err:#}");
         let s = parse_spec("# mypaas.service=a\n# mypaas.maxmem=64g\n").unwrap();
         assert!(prepare(&paths, &cfg, &limits, &s, &admin).is_err());
         let s = parse_spec("# mypaas.service=a\n# mypaas.env=TOKEN\n").unwrap();
@@ -851,5 +929,20 @@ mod tests {
         assert!(check_url_conflicts(&paths, &mine).is_ok());
         let same = parse_spec("# mypaas.service=other\n# mypaas.url=https://x.com\n").unwrap();
         assert!(check_url_conflicts(&paths, &same).is_ok());
+    }
+
+    #[test]
+    fn redirect_hosts_cannot_take_other_services_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths { root: dir.path().to_path_buf() };
+        let other = parse_spec("# mypaas.service=other\n# mypaas.url=https://x.com\n# mypaas.redirect=https://www.x.com\n").unwrap();
+        let rec = DeployRecord { spec: other, deploy_id: "1".into(), image_id: "i".into(), time: 0, key_name: "k".into() };
+        std::fs::create_dir_all(paths.service_dir("other")).unwrap();
+        std::fs::write(paths.service_dir("other").join("current.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        // My redirect onto their url, and my url onto their redirect.
+        let mine = parse_spec("# mypaas.service=mine\n# mypaas.url=https://y.com\n# mypaas.redirect=https://x.com\n").unwrap();
+        assert!(format!("{:#}", check_url_conflicts(&paths, &mine).unwrap_err()).contains("other"));
+        let mine = parse_spec("# mypaas.service=mine\n# mypaas.url=https://www.x.com\n").unwrap();
+        assert!(format!("{:#}", check_url_conflicts(&paths, &mine).unwrap_err()).contains("other"));
     }
 }
