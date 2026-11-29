@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::spec::{is_valid_host, parse_size};
 
-pub const TRAEFIK_VERSION: &str = "3.7.17";
+pub const TRAEFIK_VERSION: &str = "3.8.0";
 /// Digest of the multi-arch image for TRAEFIK_VERSION, so a re-pushed tag
 /// cannot change what runs on the internet-facing port. Update both together.
-pub const TRAEFIK_DIGEST: &str = "sha256:f4bb143d1135a579b630ed491e17ec50f6f7c9c6a30585ff3d385471d2a86f5a";
+pub const TRAEFIK_DIGEST: &str = "sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17";
 
 pub fn traefik_image() -> String {
     format!("traefik:v{TRAEFIK_VERSION}@{TRAEFIK_DIGEST}")

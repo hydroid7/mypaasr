@@ -399,7 +399,7 @@ impl Router {
             "--mount", &mount(&env.home.join("staticroutes.toml"), "/staticroutes.toml", true),
             "--mount", &mount(&env.home.join("run"), "/mypaas-run", true),
             "--mount", &mount(&env.home.join("logs"), "/mypaas-logs", false),
-            "traefik:v3.7.17", "--configFile=/traefik.toml",
+            "traefik:v3.8.0", "--configFile=/traefik.toml",
         ]);
         assert!(ok, "cannot start traefik");
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -443,7 +443,7 @@ impl Drop for Router {
 /// in the stats with exact counts and plausible latencies, and the access log
 /// holds no client addresses or paths.
 #[test]
-#[ignore = "needs docker and the traefik:v3.7.17 image"]
+#[ignore = "needs docker and the traefik:v3.8.0 image"]
 fn traffic_stats_match_the_requests_sent() {
     let env = Env::new(&[]);
     let svc = env.svc("traffic");
@@ -507,7 +507,7 @@ fn traffic_stats_match_the_requests_sent() {
 /// Redirect hosts answer with a permanent redirect to the first url, keeping
 /// path and query, and never reach the container.
 #[test]
-#[ignore = "needs docker and the traefik:v3.7.17 image"]
+#[ignore = "needs docker and the traefik:v3.8.0 image"]
 fn redirect_domains_point_to_the_canonical_url() {
     let env = Env::new(&[]);
     let svc = env.svc("canon");

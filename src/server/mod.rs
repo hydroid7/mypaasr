@@ -49,6 +49,16 @@ impl DeployLock {
     }
 }
 
+impl Drop for DeployLock {
+    // Closing the file is not enough: a child forked at that moment (docker is
+    // spawned all the time) shares the open file description until it execs,
+    // and the flock stays held. LOCK_UN releases it for every holder at once.
+    fn drop(&mut self) {
+        // SAFETY: flock on a file descriptor we own, still open here.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Removes everything in `~/_mypaas/tmp`. Call only while holding the deploy lock.
 pub fn clean_tmp(paths: &Paths) -> Result<()> {
     let tmp = paths.tmp();

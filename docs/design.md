@@ -390,7 +390,7 @@ parses every Dockerfile there, so they always match the parser.
 - Only Traefik and the daemon use the socket. No service can mount it.
 - Traefik gets it through `mypaas server socket-proxy`, which allows only `GET`
   and `HEAD` on `/_ping`, `/version`, `/events`, `/containers/json` and
-  `/containers/<id>/json` (the calls Traefik 3.7.17 makes), and removes
+  `/containers/<id>/json` (the calls Traefik 3.8.0 makes), and removes
   environment variables, and with them the secrets, from what it returns. The
   internet-facing process is therefore not root-equivalent. The proxy runs
   without network access and without capabilities.
@@ -439,7 +439,7 @@ secrets, unless the server config says otherwise.
 
 Traefik is configured by two files that `server init` writes and by labels on
 each container. The daemon never talks to Traefik directly. The image is
-pinned to `traefik:v3.7.17` by digest and moves with mypaas releases; 3.7
+pinned to `traefik:v3.8.0` by digest and moves with mypaas releases; 3.8
 needs Docker Engine API 1.40 or newer.
 
 Traefik is the only process on a public port, so its container gets as little
