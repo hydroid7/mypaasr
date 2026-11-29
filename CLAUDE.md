@@ -8,4 +8,4 @@
   or the document is wrong.
 - Run `cargo test` and `cargo clippy --all-targets` before reporting work as
   done. Mention whether the Docker end-to-end tests were run.
-- Commit only when asked. Work happens on the `mypaas-rs` branch.
+- Commit only when asked. Work happens on `master`, the only branch.
