@@ -10,8 +10,11 @@ address = ":80"
 readTimeout = "60s"
 idleTimeout = "60s"
 
+# Drop headers whose names alias another (X_Forwarded_For for
+# X-Forwarded-For), so a client cannot spoof what Traefik sets.
 [entryPoints.web.http]
 maxHeaderBytes = 32768
+aliasHeadersStrategy = "delete"
 
 [entryPoints.web-secure]
 address = ":443"
@@ -25,6 +28,7 @@ idleTimeout = "60s"
 
 [entryPoints.web-secure.http]
 maxHeaderBytes = 32768
+aliasHeadersStrategy = "delete"
 
 [entryPoints.web-secure.http2]
 maxConcurrentStreams = 100

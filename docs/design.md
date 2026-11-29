@@ -452,6 +452,9 @@ of memory and 512 processes.
 - `traefik.toml`: entrypoints `web` (80, 60 s read timeout) and `web-secure`
   (443, `router.read_timeout` for uploads, 300 s by default), both with a 60 s
   idle timeout and 32 KiB headers, HTTP/2 with 100 streams per connection.
+  Both set `aliasHeadersStrategy = "delete"`: a header whose name aliases
+  another (`X_Forwarded_For` for `X-Forwarded-For`) is dropped, so a backend
+  that normalises names cannot read a forged copy of a header Traefik sets.
   Traefik has no separate header timeout, so the read timeout also limits slow
   headers. Then the Docker provider through the socket proxy with
   `exposedByDefault = false`, the file provider for `staticroutes.toml`, Let's
@@ -821,6 +824,11 @@ Each entry: what was decided, and why.
   anyone lock out its owner.
 - **The host is signed.** Without it, a server that a user's key also trusts
   could replay that user's requests to this one.
+- **Alias headers are deleted, not rejected.** `aliasHeadersStrategy =
+  "delete"` on both entry points stops a client smuggling `X_Forwarded_For`
+  past Traefik to the daemon or a backend. `reject` would answer 400 to
+  clients that send such names innocently; deleting only loses headers that
+  no service should rely on.
 - **Limits at two layers.** Traefik limits requests per address before
   anything reaches the daemon; the daemon limits requests in flight per
   address again, because its failure counter only moves when a request ends.

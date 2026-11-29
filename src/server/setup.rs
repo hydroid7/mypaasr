@@ -175,8 +175,11 @@ address = ":80"
 readTimeout = "{web_read}"
 idleTimeout = "60s"
 
+# Drop headers whose names alias another (X_Forwarded_For for
+# X-Forwarded-For), so a client cannot spoof what Traefik sets.
 [entryPoints.web.http]
 maxHeaderBytes = 32768
+aliasHeadersStrategy = "delete"
 
 [entryPoints.web-secure]
 address = ":443"
@@ -190,6 +193,7 @@ idleTimeout = "60s"
 
 [entryPoints.web-secure.http]
 maxHeaderBytes = 32768
+aliasHeadersStrategy = "delete"
 
 [entryPoints.web-secure.http2]
 maxConcurrentStreams = 100
@@ -731,6 +735,10 @@ mod tests {
         assert_eq!(ws["transport"]["respondingTimeouts"]["readTimeout"].as_str(), Some("300s"));
         assert_eq!(ws["http"]["maxHeaderBytes"].as_integer(), Some(32768));
         assert_eq!(t["entryPoints"]["web"]["transport"]["respondingTimeouts"]["readTimeout"].as_str(), Some("60s"));
+        // X_Forwarded_For must not reach the daemon as X-Forwarded-For.
+        for ep in ["web", "web-secure"] {
+            assert_eq!(t["entryPoints"][ep]["http"]["aliasHeadersStrategy"].as_str(), Some("delete"), "{ep}");
+        }
         let routers = &s["http"]["routers"];
         for r in ["mypaas-upload", "mypaas-api"] {
             let mw: Vec<&str> = routers[r]["middlewares"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
