@@ -7,9 +7,8 @@ SSH needed for deploys, no database.
 
 This document describes how the system works and why. The decisions log at
 the end records each design decision with its reason; when the code and this
-document disagree, one of them is a bug. The security review, with its
-findings, the remaining risk and an operator checklist, is in
-[security.md](security.md).
+document disagree, one of them is a bug. The remaining risk, an operator
+checklist and how to report a vulnerability are in [security.md](security.md).
 
 ## Contents
 
@@ -58,7 +57,7 @@ but on the server, Kubernetes, raw TCP or UDP services.
 | Actor | Can | Cannot |
 | --- | --- | --- |
 | Internet client without a key | Reach ports 80 and 443 and send small requests, which are rejected cheaply and slowed down exponentially | Upload data, read anything, learn whether a key id exists |
-| Holder of a scoped key | Deploy, roll back, read logs of, manage secrets of or remove the services its scope covers. Its containers run with all capabilities dropped on their own network, and can join any shared network they name. | Act on services outside its scope, read a secret value back, route the admin domain or another service's URL, set Traefik labels, mount host paths, add capabilities, run privileged containers |
+| Holder of a scoped key | Deploy, roll back, read logs of, manage secrets of or remove the services its scope covers. Its containers run with all capabilities dropped on their own network, and can join any shared network they name. A deploy key runs code that sees the secrets of the services it deploys. | Act on services outside its scope, read a secret value back through the API, reach the host's own ports or the metadata service from a build, route the admin domain or another service's URL, set Traefik labels, mount host paths, add capabilities, run privileged containers |
 | Holder of an admin key | Additionally add capabilities and mount allowlisted host paths | Add, change or remove keys, or change the allowlist (both are edited on the server only) |
 | LAN observer (LAN mode on) | Read plain-HTTP traffic to `.local` services; see which names are announced; with `plain_admin`, also read the admin API's requests and responses, including secret values, and answer for the admin name if it wins it on the network | Forge a signed request, upload a bundle or use a key. Signatures, tickets and the bundle hash still hold, but a captured request can be relayed within its 30-second window (see [security.md](security.md#lan-mode)) |
 
@@ -159,7 +158,8 @@ the signature in `X-Mypaas-Key`, `X-Mypaas-Time`, `X-Mypaas-Nonce` and
 
 - Bodies are at most 64 KiB (16 KiB for a secret value).
 - Timestamps are accepted within 30 seconds of the server's clock.
-- Nonces are remembered for 60 seconds, so a captured request cannot be
+- Nonces are remembered for 65 seconds, longer than a timestamp stays
+  acceptable (61 seconds and rounding), so a captured request cannot be
   replayed.
 - Every error response carries the server's time, so the client can point out
   clock skew.
@@ -359,6 +359,14 @@ parses every Dockerfile there, so they always match the parser.
   include the metadata service that hands out the VM's credentials.
   `mypaas-firewall.service` rejects that traffic in Docker's `DOCKER-USER`
   chain and re-applies the rule whenever Docker restarts.
+- Builds also fetch from the host itself: `ADD <url>`, git sources and image
+  pulls are made by dockerd or containerd in the host's network namespace,
+  where `DOCKER-USER` does not apply and loopback is reachable. The same unit
+  sends the output of the `docker.service` and `containerd.service` cgroups
+  through a `MYPAAS-HOST` chain that rejects connections to any of the host's
+  own addresses and to link-local addresses, DNS excepted (Docker forwards
+  container lookups to a loopback resolver such as systemd-resolved). A
+  registry mirror on the host itself therefore does not work.
 - The daemon listens on loopback, so containers cannot reach it through their
   bridge gateway.
 - There are no host port mappings. Everything public goes through Traefik as
@@ -780,7 +788,7 @@ the API.
 
 | Command | What it does |
 | --- | --- |
-| `server init [--domain D] [--email E] [--key FILE] [--lan]` | Creates `~/_mypaas`, `config.toml`, `authorized_keys`, `acme.json` (0600), the Traefik files and the systemd units, and starts `mypaas-firewall`. `--key` adds the first key with `admin`, because without one nobody can log in. `--lan` sets `lan.enabled`; with a `.local` `--domain` it also sets `plain_admin`, after a warning. Safe to run again: keys, certificates and secrets stay. |
+| `server init [--domain D] [--email E] [--key FILE] [--lan]` | Creates `~/_mypaas`, `config.toml`, `authorized_keys`, `acme.json` (0600), the Traefik files and the systemd units, and (re)starts `mypaas-firewall`, so a rerun after an upgrade applies new firewall rules. `--key` adds the first key with `admin`, because without one nobody can log in. `--lan` sets `lan.enabled`; with a `.local` `--domain` it also sets `plain_admin`, after a warning. Safe to run again: keys, certificates and secrets stay. |
 | `server restart all\|daemon\|router` | `daemon` restarts `mypaasd`; `router` rewrites the Traefik files, restarts the socket proxy, pulls the pinned image and replaces the Traefik container; `all` does both |
 | `server deploy DIR` | Deploys a local directory as admin through the same code as the API, for debugging |
 | `server key add FILE\|- --name N --scope S… [--expires DATE]` | Validates the key and appends it atomically |
@@ -963,6 +971,26 @@ Each entry: what was decided, and why.
   enabled config rather than ignoring it.
 - **Sandbox grows only with LAN mode.** The unit adds `AF_NETLINK` to the allowed
   address families only when `lan.enabled` is set; otherwise it is unchanged.
+- **Builds are firewalled by cgroup, not by Dockerfile checks** (security
+  review, 2026-11-29). A build could `ADD http://127.0.0.1:<port>/…` or the
+  metadata service and read the answer in its build log, because dockerd
+  fetches it on the host. Refusing remote `ADD` in the Dockerfile would miss
+  `ONBUILD` lines in base images and custom `# syntax=` frontends; an
+  `OUTPUT` rule on Docker's own cgroups catches every source. Cost: a registry
+  mirror on the server itself is unreachable for pulls.
+- **Nonces outlive the timestamp window** (security review, 2026-11-29).
+  A timestamp is accepted for up to 61 seconds after a request is first seen,
+  so nonces are kept for 65 seconds; with 60, the last second of the window
+  allowed a replay.
+- **The client shows server text inert** (security review, 2026-11-29). Log
+  lines and build output come from containers that a deploy key controls.
+  The client keeps colour codes and prints every other control character,
+  and bidirectional overrides, as escapes, so a log line cannot rewrite the
+  terminal or fake a `result: ok`. Lines longer than 1 MiB are split.
+- **Output read from images is capped** (security review, 2026-11-29).
+  `/etc/passwd` and `/etc/group` are read from the image with `docker cp`, at
+  most 1 MiB each, so a huge file in an image cannot exhaust the daemon's
+  memory.
 
 ## Open questions
 

@@ -195,6 +195,17 @@ cmd_test() {
     vm "sudo docker run --rm busybox:1.36 wget -T 5 -O- http://169.254.169.254/ 2>&1 | grep -q refused"
   check "the metadata rule survives a Docker restart, once" \
     vm "sudo systemctl restart docker && sleep 3 && test \$(sudo iptables -S DOCKER-USER | grep -c 169.254.0.0/16) = 1"
+  check "Docker's own downloads are hooked into MYPAAS-HOST, once" \
+    vm "test \$(sudo iptables -S OUTPUT | grep -c 'system.slice/docker.service.* -j MYPAAS-HOST') = 1"
+  # dockerd fetches ADD urls on the host, where 127.0.0.1 is the server itself.
+  check "a build cannot ADD from a port on the server's loopback" \
+    vm "mkdir -p /tmp/ssrf/www /tmp/ssrf/ctx && echo secret > /tmp/ssrf/www/s && \
+        (cd /tmp/ssrf/www && timeout 60 python3 -m http.server 18977 --bind 127.0.0.1 >/dev/null 2>&1 &) && sleep 1 && \
+        curl -fs http://127.0.0.1:18977/s >/dev/null && \
+        printf 'FROM busybox:1.36\nADD http://127.0.0.1:18977/s /s\n' > /tmp/ssrf/ctx/Dockerfile && \
+        ! sudo docker build --no-cache -q /tmp/ssrf/ctx >/dev/null 2>&1"
+  check "containers still resolve names through Docker's DNS" \
+    vm "sudo docker run --rm busybox:1.36 nslookup deb.debian.org >/dev/null"
   check "the router came back after the Docker restart" \
     vm "for i in \$(seq 30); do sudo docker inspect -f '{{.State.Running}}' mypaas-router 2>/dev/null | grep -q true && exit 0; sleep 1; done; exit 1"
 

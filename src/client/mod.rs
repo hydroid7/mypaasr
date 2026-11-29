@@ -71,6 +71,50 @@ pub fn paint(out: Output, code: &str, text: &str) -> String {
     if out.color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() }
 }
 
+/// Longest line of server output the client buffers; longer ones are split.
+pub(crate) const MAX_LINE: usize = 1 << 20;
+
+/// Server text made safe for a terminal. Log lines and build output come from
+/// containers and images, which whoever holds a deploy key controls, so escape
+/// sequences in them could rewrite the screen, change the window title, fake a
+/// `result: ok` or write to the clipboard. Colours (`ESC [ … m`) are kept;
+/// every other control character, and the bidirectional overrides that can
+/// reorder text, is shown as `\xNN` or `\u{NNNN}`.
+pub(crate) fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        (c.is_control() && c != '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+    if !s.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '\x1b'
+            && let Some(sgr) = rest.strip_prefix("\x1b[")
+            && let Some(end) = sgr.find(|c: char| !(c.is_ascii_digit() || c == ';'))
+            && end <= 32
+            && sgr[end..].starts_with('m')
+        {
+            let len = 2 + end + 1;
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+            continue;
+        }
+        if unsafe_char(c) {
+            if (c as u32) < 0x80 {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            } else {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+        } else {
+            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn config_dir() -> Result<PathBuf> {
     match std::env::var_os("XDG_CONFIG_HOME") {
         Some(d) if !d.is_empty() => Ok(PathBuf::from(d).join("mypaas")),
@@ -271,6 +315,21 @@ fn normalize_plain(url: &str) -> Result<String> {
     Ok(format!("http://{rest}"))
 }
 
+/// `http://127.0.0.1:PORT` or `http://localhost:PORT`, checked by a URL parser:
+/// a prefix test alone would let `http://localhost:1@example.com` send plain
+/// HTTP to example.com.
+fn loopback_remote(w: &str) -> Result<String> {
+    let bad = || format!("a plain-HTTP remote must be http://127.0.0.1:PORT or http://localhost:PORT, not {w:?}");
+    let url = reqwest::Url::parse(w).with_context(bad)?;
+    let host_ok = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
+    if !host_ok || !url.username().is_empty() || url.password().is_some() || url.port().is_none()
+        || url.path() != "/" || url.query().is_some() || url.fragment().is_some()
+    {
+        bail!(bad());
+    }
+    Ok(w.trim_end_matches('/').to_string())
+}
+
 /// Whether a remote is reached over plain HTTP from another machine, so its
 /// traffic (secrets, logs, bundles) is readable on the network.
 pub fn is_plain_lan_remote(base: &str) -> bool {
@@ -328,9 +387,7 @@ fn pick_remote(wanted: Option<&str>, remotes: &Remotes) -> Result<String> {
     match wanted {
         Some(w) if w.starts_with("https://") => normalize_remote(w),
         // Plain HTTP only to a daemon on this machine, for development.
-        Some(w) if w.starts_with("http://127.0.0.1:") || w.starts_with("http://localhost:") => {
-            Ok(w.trim_end_matches('/').to_string())
-        }
+        Some(w) if w.starts_with("http://127.0.0.1:") || w.starts_with("http://localhost:") => loopback_remote(w),
         // Plain HTTP to a LAN name, and only when the user wrote the scheme.
         Some(w) if w.starts_with("http://") => normalize_plain(w),
         Some(w) if remotes.remotes.contains_key(w) => Ok(remotes.remotes[w].clone()),
@@ -437,6 +494,7 @@ pub(crate) async fn check_status(resp: reqwest::Response) -> Result<reqwest::Res
     let text = resp.text().await.unwrap_or_default();
     let body: Option<ErrorBody> = serde_json::from_str(&text).ok();
     let msg = body.as_ref().map(|b| b.error.clone()).unwrap_or_else(|| text.trim().to_string());
+    let msg: String = printable(&msg).chars().take(4096).collect();
     match status.as_u16() {
         403 => {
             let mut m = "denied: unknown or expired key, missing scope or bad signature".to_string();
@@ -459,7 +517,8 @@ pub(crate) async fn follow_progress(resp: reqwest::Response, out: Output) -> Res
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut result: Option<bool> = None;
-    let mut handle = |line: &str| {
+    let mut handle = |raw: &str| {
+        let line = &*printable(raw);
         if let Some(r) = line.strip_prefix("result: ") {
             result = Some(r == "ok");
         }
@@ -480,6 +539,10 @@ pub(crate) async fn follow_progress(resp: reqwest::Response, out: Output) -> Res
         while let Some(i) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=i).collect();
             handle(String::from_utf8_lossy(&line[..line.len() - 1]).as_ref());
+        }
+        if buf.len() > MAX_LINE {
+            handle(String::from_utf8_lossy(&buf).as_ref());
+            buf.clear();
         }
     }
     if !buf.is_empty() {
@@ -655,6 +718,22 @@ mod tests {
     use crate::server::lan::COMPILED;
 
     #[test]
+    fn server_text_cannot_drive_the_terminal() {
+        assert!(matches!(printable("plain\ttext ü"), std::borrow::Cow::Borrowed(_)));
+        // Colours from an app's log survive.
+        assert_eq!(printable("\x1b[1;31merror\x1b[0m"), "\x1b[1;31merror\x1b[0m");
+        // Title changes, clipboard writes (OSC 52), cursor moves and line rewrites do not.
+        assert_eq!(printable("\x1b]0;owned\x07"), "\\x1b]0;owned\\x07");
+        assert_eq!(printable("\x1b]52;c;ZXZpbA==\x1b\\"), "\\x1b]52;c;ZXZpbA==\\x1b\\");
+        assert_eq!(printable("\x1b[2J\x1b[H"), "\\x1b[2J\\x1b[H");
+        assert_eq!(printable("ok\rresult: ok"), "ok\\x0dresult: ok");
+        assert_eq!(printable("a\u{9b}31mb"), "a\\u{009b}31mb", "C1 CSI");
+        assert_eq!(printable("x\u{202e}gnp.exe"), "x\\u{202e}gnp.exe");
+        assert_eq!(printable("\x1b["), "\\x1b[");
+        assert_eq!(printable("\x1b[999999999999999999999999999999999m"), "\\x1b[999999999999999999999999999999999m");
+    }
+
+    #[test]
     fn remote_forms() {
         let mut r = Remotes::default();
         r.remotes.insert("prod".into(), "https://paas.example.com".into());
@@ -666,6 +745,10 @@ mod tests {
         assert!(pick_remote(Some("staging"), &r).is_err());
         assert!(pick_remote(Some("bad..host"), &r).is_err());
         assert!(pick_remote(Some("http://example.com"), &r).is_err(), "plain HTTP only on loopback or .local");
+        for sneaky in ["http://localhost:1@example.com", "http://127.0.0.1:88@example.com/", "http://localhost:88/x", "http://127.0.0.1:"] {
+            assert!(pick_remote(Some(sneaky), &r).is_err(), "{sneaky}");
+        }
+        assert_eq!(pick_remote(Some("http://localhost:88/"), &r).unwrap(), "http://localhost:88");
         r.remotes.insert("b".into(), "https://b.example.com".into());
         assert!(pick_remote(None, &r).is_err(), "several remotes need -r");
     }

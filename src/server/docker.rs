@@ -25,13 +25,42 @@ pub async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Like [`docker`], but returns stdout as raw bytes.
-pub async fn docker_bytes(args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("docker").args(args).stdin(Stdio::null()).output().await.context("cannot run docker")?;
-    if !out.status.success() {
-        bail!("docker {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+/// Like [`docker`], but returns at most `max` bytes of stdout. Fails instead of
+/// buffering more: the output can come from an image, which a deploy key controls.
+pub async fn docker_bytes(args: &[&str], max: u64) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("docker");
+    cmd.args(args);
+    capped_stdout(cmd, &format!("docker {}", args.first().unwrap_or(&"")), max).await
+}
+
+async fn capped_stdout(mut cmd: Command, what: &str, max: u64) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("cannot run {what}"))?;
+    let mut stdout = child.stdout.take().context("no stdout")?;
+    let mut stderr = child.stderr.take().context("no stderr")?;
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
+        buf
+    });
+    let mut out = Vec::new();
+    (&mut stdout).take(max + 1).read_to_end(&mut out).await?;
+    if out.len() as u64 > max {
+        let _ = child.kill().await;
+        bail!("{what} wrote more than {max} bytes");
     }
-    Ok(out.stdout)
+    let status = child.wait().await?;
+    let err = err_task.await.unwrap_or_default();
+    if !status.success() {
+        bail!("{what} failed: {}", String::from_utf8_lossy(&err).trim());
+    }
+    Ok(out)
 }
 
 /// Like [`docker`], but a failure is only logged.
@@ -210,6 +239,24 @@ pub async fn container_ip(container: &str, network: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn output_from_an_image_is_never_buffered_past_its_cap() {
+        let run = |n: &str| {
+            let mut c = Command::new("head");
+            c.args(["-c", n, "/dev/zero"]);
+            c
+        };
+        assert_eq!(capped_stdout(run("1000"), "head", 1000).await.unwrap().len(), 1000);
+        // Endless output stops at the cap instead of filling the daemon's memory.
+        let mut endless = Command::new("cat");
+        endless.arg("/dev/zero");
+        let err = capped_stdout(endless, "cat", 1 << 16).await.unwrap_err();
+        assert!(format!("{err:#}").contains("more than 65536 bytes"), "{err:#}");
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo nope >&2; exit 3"]);
+        assert!(format!("{:#}", capped_stdout(failing, "sh", 10).await.unwrap_err()).contains("nope"));
+    }
 
     #[test]
     fn stats_lines() {

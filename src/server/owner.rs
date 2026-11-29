@@ -64,13 +64,17 @@ async fn read_account_files(image: &str) -> Result<(String, String)> {
     Ok((passwd.unwrap_or_default(), group.unwrap_or_default()))
 }
 
+/// Larger account files are not read; the user then stays unresolved.
+const MAX_ACCOUNT_FILE: u64 = 1 << 20;
+
 /// `docker cp` writes a tar stream with the one file in it.
 async fn read_file_from(container: &str, path: &str) -> Result<String> {
-    let tar_bytes = docker_bytes(&["cp", &format!("{container}:{path}"), "-"]).await?;
+    // Room for the tar headers around the file.
+    let tar_bytes = docker_bytes(&["cp", &format!("{container}:{path}"), "-"], MAX_ACCOUNT_FILE + 64 * 1024).await?;
     let mut archive = tar::Archive::new(&tar_bytes[..]);
     let mut entry = archive.entries()?.next().context("empty archive")??;
     let mut text = String::new();
-    entry.by_ref().take(1 << 20).read_to_string(&mut text)?;
+    entry.by_ref().take(MAX_ACCOUNT_FILE).read_to_string(&mut text)?;
     Ok(text)
 }
 

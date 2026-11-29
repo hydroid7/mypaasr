@@ -36,12 +36,12 @@ You need a Linux server with Docker and systemd, and a DNS name for the admin
 API (here `paas.example.com`) pointing at it. Ports 80 and 443 must be free.
 
 Install mypaas from the [latest release](https://github.com/hydroid7/mypaasr/releases/latest).
-On Debian or Ubuntu (amd64), as root, take the `.deb` (replace `0.2.0` with
+On Debian or Ubuntu (amd64), as root, take the `.deb` (replace `0.3.0` with
 the release's version):
 
 ```sh
-curl -fLO https://github.com/hydroid7/mypaasr/releases/download/v0.2.0/mypaas_0.2.0_amd64.deb
-apt install ./mypaas_0.2.0_amd64.deb      # /usr/bin/mypaas; recommends Docker
+curl -fLO https://github.com/hydroid7/mypaasr/releases/download/v0.3.0/mypaas_0.3.0_amd64.deb
+apt install ./mypaas_0.3.0_amd64.deb      # /usr/bin/mypaas; recommends Docker
 ```
 
 On any other x86_64 Linux, take the static binary, which runs whatever the
@@ -717,8 +717,9 @@ always arrives from your IPv4 range or your unique local prefix.
 
 ## Security model
 
-The full review, the remaining risk and a checklist for the server's operator
-(host firewall, SSH, keys) are in [docs/security.md](docs/security.md).
+The remaining risk, a checklist for the server's operator (host firewall,
+SSH, keys) and how to report a vulnerability are in
+[docs/security.md](docs/security.md).
 
 - **One public entry.** Traefik is the only process on a public port, and it
   forwards only `/v1/` on the admin domain to the daemon, which listens on
@@ -740,6 +741,11 @@ The full review, the remaining risk and a checklist for the server's operator
   the secrets, from what it returns.
 - **Hardened systemd units.** The daemon and the socket proxy run sandboxed;
   the proxy has no network and no capabilities at all.
+- **No way from a container or a build to the host.** `mypaas-firewall`
+  keeps containers and builds away from the cloud metadata service, and keeps
+  Docker's own downloads (`ADD <url>`, image pulls) away from the server's
+  own ports, so a Dockerfile cannot read a service that listens on loopback.
+  A registry mirror on the server itself therefore cannot be used.
 - **LAN mode is opt-in.** When on, names are announced on the local network and
   `plain_admin` can serve the admin API over plain HTTP. Both weaken the rules
   above for that network; see [docs/security.md](docs/security.md#lan-mode).

@@ -415,18 +415,49 @@ WantedBy=multi-user.target
     )
 }
 
-/// Keeps containers, and builds, away from link-local addresses. On AWS, GCP
-/// and Azure the instance metadata service at 169.254.169.254 hands out the
-/// VM's cloud credentials to anyone who asks, so an SSRF bug in any hosted
-/// app would become a cloud account compromise. Docker's DOCKER-USER chain sees
-/// all traffic leaving container networks; the rule is put back whenever
-/// Docker restarts.
+/// Keeps containers and builds away from the cloud metadata service and the
+/// host's own ports.
+///
+/// On AWS, GCP and Azure the instance metadata service at 169.254.169.254
+/// hands out the VM's cloud credentials to anyone who asks, so an SSRF bug in
+/// any hosted app would become a cloud account compromise. Docker's
+/// DOCKER-USER chain sees all traffic leaving container networks.
+///
+/// Builds also fetch on the host: `ADD <url>`, git sources and image pulls are
+/// made by dockerd (or containerd) in the host's network namespace, not in a
+/// container, so DOCKER-USER never sees them. Without a rule, a deploy key
+/// could `ADD http://127.0.0.1:<port>/…` from a service bound to loopback, or
+/// from the metadata service, and read the answer in its build log. The
+/// MYPAAS-HOST chain refuses connections from those two cgroups to any local
+/// address and to link-local addresses. DNS stays open, since Docker forwards
+/// container lookups to a resolver on loopback such as systemd-resolved.
+///
+/// Every rule is put back whenever Docker restarts (`PartOf`), which also
+/// rebinds the cgroup match to Docker's new cgroup.
 pub fn firewall_unit() -> String {
     let rule4 = "DOCKER-USER -d 169.254.0.0/16 -j REJECT --reject-with icmp-port-unreachable";
     let rule6 = "DOCKER-USER -d fd00:ec2::254/128 -j REJECT";
+    let chain = "MYPAAS-HOST";
+    let fill = |tool: &str, link_local: &str| {
+        format!(
+            "{tool} -N {chain} 2>/dev/null; {tool} -F {chain} && \
+             {tool} -A {chain} -p udp --dport 53 -j RETURN && {tool} -A {chain} -p tcp --dport 53 -j RETURN && \
+             {tool} -A {chain} -m addrtype --dst-type LOCAL -j REJECT && {tool} -A {chain} -d {link_local} -j REJECT"
+        )
+    };
+    let hook = |tool: &str, unit: &str| {
+        let r = format!("OUTPUT -m cgroup --path system.slice/{unit} -j {chain}");
+        format!("{tool} -C {r} 2>/dev/null || {tool} -I {r}")
+    };
+    let check4 = format!("iptables -C {rule4} 2>/dev/null || iptables -I {rule4}");
+    let check6 = format!("ip6tables -C {rule6} 2>/dev/null || ip6tables -I {rule6}");
+    let unhook = |tool: &str| {
+        let d = |unit: &str| format!("{tool} -D OUTPUT -m cgroup --path system.slice/{unit} -j {chain}");
+        format!("{}; {}; {tool} -F {chain}; {tool} -X {chain}", d("docker.service"), d("containerd.service"))
+    };
     format!(
         r#"[Unit]
-Description=mypaas: block containers from the cloud metadata service
+Description=mypaas: block containers and builds from the metadata service and host ports
 After=docker.service
 Requires=docker.service
 PartOf=docker.service
@@ -434,13 +465,29 @@ PartOf=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'iptables -C {rule4} 2>/dev/null || iptables -I {rule4}'
-ExecStart=-/bin/sh -c 'ip6tables -C {rule6} 2>/dev/null || ip6tables -I {rule6}'
+ExecStart=/bin/sh -c '{check4}'
+ExecStart=-/bin/sh -c '{check6}'
+ExecStart=/bin/sh -c '{fill4}'
+ExecStart=/bin/sh -c '{hook4_docker}'
+ExecStart=-/bin/sh -c '{hook4_containerd}'
+ExecStart=-/bin/sh -c '{fill6}'
+ExecStart=-/bin/sh -c '{hook6_docker}'
+ExecStart=-/bin/sh -c '{hook6_containerd}'
 ExecStop=-/bin/sh -c 'iptables -D {rule4}; ip6tables -D {rule6}'
+ExecStop=-/bin/sh -c '{unhook4}'
+ExecStop=-/bin/sh -c '{unhook6}'
 
 [Install]
 WantedBy=docker.service
-"#
+"#,
+        fill4 = fill("iptables", "169.254.0.0/16"),
+        fill6 = fill("ip6tables", "fe80::/10"),
+        hook4_docker = hook("iptables", "docker.service"),
+        hook4_containerd = hook("iptables", "containerd.service"),
+        hook6_docker = hook("ip6tables", "docker.service"),
+        hook6_containerd = hook("ip6tables", "containerd.service"),
+        unhook4 = unhook("iptables"),
+        unhook6 = unhook("ip6tables"),
     )
 }
 
@@ -450,9 +497,11 @@ fn write_systemd_units(paths: &Paths, cfg: &ServerConfig) -> Result<()> {
     write_atomic(Path::new(PROXY_UNIT), proxy_unit(paths, &exe).as_bytes(), 0o644)?;
     write_atomic(Path::new(FIREWALL_UNIT), firewall_unit().as_bytes(), 0o644)?;
     run("systemctl", &["daemon-reload"])?;
-    if let Err(e) = run("systemctl", &["enable", "--now", "mypaas-firewall"]) {
+    // Restarted, not just started: an upgraded unit must replace the rules of
+    // the one that is already active.
+    if let Err(e) = run("systemctl", &["enable", "mypaas-firewall"]).and_then(|()| run("systemctl", &["restart", "mypaas-firewall"])) {
         // For example Docker with its nftables backend, which has no DOCKER-USER chain.
-        eprintln!("warning: could not block the cloud metadata service for containers: {e:#}");
+        eprintln!("warning: could not block the cloud metadata service and host ports for containers and builds: {e:#}");
     }
     run("systemctl", &["enable", "mypaasd"])?;
     if cfg.router.socket_proxy {
@@ -718,6 +767,26 @@ mod tests {
         assert!(u.contains("-C DOCKER-USER -d 169.254.0.0/16"), "checks before inserting, so restarts add no duplicates");
         assert!(u.contains("-I DOCKER-USER -d 169.254.0.0/16"));
         assert!(u.contains("PartOf=docker.service"), "re-applied when Docker restarts");
+    }
+
+    #[test]
+    fn builds_cannot_fetch_from_the_host_or_the_metadata_service() {
+        let u = firewall_unit();
+        let exec: Vec<&str> = u.lines().filter(|l| l.starts_with("ExecStart=")).collect();
+        let strict = |needle: &str| exec.iter().any(|l| l.starts_with("ExecStart=/bin/sh") && l.contains(needle));
+        // dockerd fetches ADD urls itself, outside any container network.
+        assert!(strict("-m cgroup --path system.slice/docker.service -j MYPAAS-HOST"), "a failure must show, not pass silently");
+        assert!(strict("-A MYPAAS-HOST -m addrtype --dst-type LOCAL -j REJECT"));
+        assert!(strict("-A MYPAAS-HOST -d 169.254.0.0/16 -j REJECT"));
+        let fill = exec.iter().find(|l| l.contains("iptables -N MYPAAS-HOST")).unwrap();
+        let dns = fill.find("--dport 53 -j RETURN").unwrap();
+        assert!(dns < fill.find("--dst-type LOCAL").unwrap(), "DNS to a loopback resolver stays open");
+        assert!(exec.iter().any(|l| l.contains("-C OUTPUT -m cgroup --path system.slice/containerd.service")), "image pulls too");
+        assert!(exec.iter().any(|l| l.contains("ip6tables -A MYPAAS-HOST -m addrtype --dst-type LOCAL")));
+        // Re-filled, not appended to, when Docker restarts; and one line per command.
+        assert!(fill.contains("-F MYPAAS-HOST &&"));
+        assert!(!u.contains('\\'), "no line continuations inside quoted commands");
+        assert!(u.contains("ExecStop=-/bin/sh -c 'iptables -D OUTPUT -m cgroup --path system.slice/docker.service -j MYPAAS-HOST;"));
     }
 
     #[test]

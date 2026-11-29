@@ -8,7 +8,9 @@ use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::Value;
 
-use super::{Api, BOLD, DIM, EXIT_DENIED, EXIT_ERROR, EXIT_USAGE, GREEN, Output, RED, YELLOW, exit, human, paint};
+use super::{
+    Api, BOLD, DIM, EXIT_DENIED, EXIT_ERROR, EXIT_USAGE, GREEN, MAX_LINE, Output, RED, YELLOW, exit, human, paint, printable,
+};
 use crate::auth;
 use crate::spec::{is_valid_env_name, is_valid_name, parse_duration_ms};
 
@@ -293,6 +295,10 @@ async fn each_line(resp: reqwest::Response, mut f: impl FnMut(&str)) -> Result<(
             let line: Vec<u8> = buf.drain(..=i).collect();
             f(String::from_utf8_lossy(&line[..line.len() - 1]).as_ref());
         }
+        if buf.len() > MAX_LINE {
+            f(String::from_utf8_lossy(&buf).as_ref());
+            buf.clear();
+        }
     }
     if !buf.is_empty() {
         f(String::from_utf8_lossy(&buf).as_ref());
@@ -326,15 +332,15 @@ pub async fn logs(remote: Option<&str>, service: &str, args: LogArgs, out: Outpu
     each_line(resp, |line| {
         let mut lock = stdout.lock();
         if out.json {
-            let _ = writeln!(lock, "{line}");
+            let _ = writeln!(lock, "{}", printable(line));
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
-        let name = v["container"].as_str().unwrap_or("?");
+        let name = printable(v["container"].as_str().unwrap_or("?"));
         if let Some(e) = v["error"].as_str() {
-            let _ = writeln!(lock, "{} {}", paint(out, DIM, &format!("[{name}]")), paint(out, RED, e));
+            let _ = writeln!(lock, "{} {}", paint(out, DIM, &format!("[{name}]")), paint(out, RED, &printable(e)));
         } else {
-            let _ = writeln!(lock, "{} {}", paint(out, DIM, &format!("[{name}]")), v["line"].as_str().unwrap_or(""));
+            let _ = writeln!(lock, "{} {}", paint(out, DIM, &format!("[{name}]")), printable(v["line"].as_str().unwrap_or("")));
         }
     })
     .await

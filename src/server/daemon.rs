@@ -26,7 +26,8 @@ use tokio::sync::Semaphore;
 use super::deploy::{self, Caller};
 use super::lan;
 use super::guard::{
-    Backoff, InFlight, IpKey, IssueError, NonceResult, Nonces, RateLimiter, SIG_CHECKS_PER_SEC, TICKET_TTL, Ticket, Tickets,
+    Backoff, InFlight, IpKey, IssueError, MAX_CLOCK_SKEW, NonceResult, Nonces, RateLimiter, SIG_CHECKS_PER_SEC, TICKET_TTL,
+    Ticket, Tickets,
 };
 use super::{DeployLock, Progress, api, clean_tmp, free_disk, stats};
 use crate::auth::{self, AuthorizedKey, Need, Scope};
@@ -36,7 +37,6 @@ use crate::spec::{is_valid_env_name, is_valid_name};
 
 pub const MAX_SMALL_BODY: u64 = 64 * 1024;
 const MAX_CONNECTIONS: usize = 64;
-const MAX_CLOCK_SKEW: u64 = 30;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const SMALL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(15);

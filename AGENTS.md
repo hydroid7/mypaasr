@@ -65,7 +65,7 @@ remote on loopback only: `mypaas -r http://127.0.0.1:88 ls`. In LAN mode with
 | `scripts/` | `build-static.sh`, `build-deb.sh` (package metadata and maintainer scripts inline), `vm-test.sh` |
 | `tests/docker.rs` | `#[ignore]`d end-to-end tests against a real Docker |
 | `examples/` | Deployable example services, one per pattern; index in [examples/README.md](examples/README.md) |
-| `docs/` | [design.md](docs/design.md) (specification and decisions log), [security.md](docs/security.md) (security review, remaining risk, operator checklist), [ci.md](docs/ci.md) (deploying from CI) |
+| `docs/` | [design.md](docs/design.md) (specification and decisions log), [security.md](docs/security.md) (remaining risk, operator checklist, reporting; no attack recipes, it is public), [ci.md](docs/ci.md) (deploying from CI) |
 
 ## Invariants to keep
 
@@ -96,6 +96,12 @@ without an explicit decision recorded in the design document.
   priorities above anything a service rule can reach.
 - **Signatures cover the host.** The canonical string includes the Host
   header; keep client and daemon in step when it changes.
+- **Builds stay off the host.** dockerd fetches `ADD <url>` and image pulls in
+  the host's network namespace. `mypaas-firewall` rejects connections from the
+  `docker.service` and `containerd.service` cgroups to local and link-local
+  addresses (DNS excepted). Keep that when changing the unit.
+- **Server text is shown inert.** Log lines and build output come from
+  containers; the client prints them through `client::printable`.
 - **Traefik gets nothing extra.** It runs with `ROUTER_HARDENING` (no
   capabilities but `NET_BIND_SERVICE`, read-only, limits) and a digest-pinned
   image. `tests/docker.rs` repeats those flags.

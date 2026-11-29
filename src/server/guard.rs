@@ -14,7 +14,14 @@ pub const MAX_LOCKOUT: Duration = Duration::from_secs(3600);
 pub const FAILURE_MEMORY: Duration = Duration::from_secs(24 * 3600);
 pub const MAX_IPS: usize = 10_000;
 
-pub const NONCE_TTL: Duration = Duration::from_secs(60);
+/// Signed requests are accepted while their whole-second timestamp is within
+/// this many seconds of the server's clock.
+pub const MAX_CLOCK_SKEW: u64 = 30;
+/// A timestamp stays acceptable from `time - skew` to the end of second
+/// `time + skew`: up to 2 * skew + 1 seconds after it is first seen, plus up
+/// to a second of rounding. A nonce must be remembered at least that long, or
+/// a captured request could be replayed in the last second of its window.
+pub const NONCE_TTL: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW + 5);
 pub const MAX_NONCES: usize = 10_000;
 
 pub const TICKET_TTL: Duration = Duration::from_secs(60);
@@ -323,6 +330,21 @@ mod tests {
         assert_eq!(n.check_and_insert("k", "a", t), NonceResult::Replayed);
         assert_eq!(n.check_and_insert("k2", "a", t), NonceResult::Fresh);
         assert_eq!(n.check_and_insert("k", "a", t + NONCE_TTL), NonceResult::Fresh);
+    }
+
+    #[test]
+    fn nonces_outlive_the_timestamp_window() {
+        // Worst case: signed with time = T + skew, first seen at second T
+        // (just after T began), replayed at the end of second T + 2 * skew,
+        // when the timestamp is still accepted.
+        let mut n = Nonces::default();
+        let t = Instant::now();
+        assert_eq!(n.check_and_insert("k", "a", t), NonceResult::Fresh);
+        let last_accepted = t + Duration::from_secs(2 * MAX_CLOCK_SKEW + 1) + Duration::from_millis(999);
+        assert_eq!(n.check_and_insert("k", "a", last_accepted), NonceResult::Replayed);
+        // Signature checks are capped at SIG_CHECKS_PER_SEC, so the table cannot
+        // fill up within one TTL and refuse fresh nonces.
+        assert!(NONCE_TTL.as_secs() * u64::from(SIG_CHECKS_PER_SEC) < MAX_NONCES as u64);
     }
 
     fn ticket(key: &str, expires: Instant) -> Ticket {
