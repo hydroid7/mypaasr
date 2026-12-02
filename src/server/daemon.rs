@@ -40,6 +40,8 @@ const MAX_CONNECTIONS: usize = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const SMALL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the body of a busy upload is discarded, see `upload`.
+const BUSY_DRAIN: Duration = Duration::from_secs(5);
 const KEYS_RELOAD: Duration = Duration::from_secs(5);
 const MIN_FREE_DISK: u64 = 1 << 30;
 
@@ -506,6 +508,10 @@ fn deploy_ticket(state: &Arc<State>, key: &AuthorizedKey, body: &[u8]) -> Result
     if free < MIN_FREE_DISK + 4 * req.size {
         return Err(Reject::Response(error(StatusCode::INSUFFICIENT_STORAGE, "not enough free disk space on the server")));
     }
+    // A waiting client asks here, so it uploads only once the slot is free.
+    if DeployLock::try_acquire(&state.paths).map_err(internal)?.is_none() {
+        return Err(Reject::Response(error(StatusCode::CONFLICT, "busy")));
+    }
     let now = Instant::now();
     let ticket = Ticket {
         key_id: key.key_id.clone(),
@@ -521,7 +527,10 @@ fn deploy_ticket(state: &Arc<State>, key: &AuthorizedKey, body: &[u8]) -> Result
             StatusCode::OK,
             serde_json::to_value(TicketResponse { ticket: token, expires_in: TICKET_TTL.as_secs() }).unwrap(),
         )),
-        Err(IssueError::TooManyOpen | IssueError::TooManyForKey) => Err(Reject::Response(too_many(Duration::from_secs(10)))),
+        Err(IssueError::TooManyOpen | IssueError::TooManyForKey) => {
+            // Other pushes are about to start, so this one waits like behind a deploy.
+            Err(Reject::Response(error(StatusCode::CONFLICT, "busy")))
+        }
     }
 }
 
@@ -541,8 +550,14 @@ async fn upload(state: &Arc<State>, ipk: IpKey, req: Request<Incoming>, length: 
     }
     let lock = match DeployLock::try_acquire(&state.paths) {
         Ok(Some(l)) => l,
-        // The ticket stays valid so the client can retry.
-        Ok(None) => return (error(StatusCode::CONFLICT, "busy"), Outcome::Other),
+        // The ticket stays valid so the client can retry. Closing the connection
+        // while Traefik still writes the body would break its pipe, and it would
+        // answer 502 instead of passing this on. So the body, whose sender holds
+        // a valid ticket, is discarded until Traefik has the answer and hangs up.
+        Ok(None) => {
+            tokio::spawn(discard(req.into_body()));
+            return (error(StatusCode::CONFLICT, "busy"), Outcome::Other);
+        }
         Err(e) => {
             tracing::error!("{e:#}");
             return (error(StatusCode::INTERNAL_SERVER_ERROR, "cannot lock"), Outcome::Other);
@@ -574,6 +589,10 @@ async fn upload(state: &Arc<State>, ipk: IpKey, req: Request<Incoming>, length: 
         finish(&tx, &ticket.service, result);
     });
     (streamed(rx), Outcome::Ok(key_name))
+}
+
+async fn discard(mut body: Incoming) {
+    let _ = tokio::time::timeout(BUSY_DRAIN, async { while let Some(Ok(_)) = body.frame().await {} }).await;
 }
 
 fn finish(tx: &Progress, what: &str, result: Result<()>) {
@@ -977,6 +996,17 @@ mod tests {
         assert_eq!(status, 400);
         // ...and never again.
         assert_eq!(raw(srv.addr, &put_upload(&ticket, b"12345")).await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn no_ticket_while_a_deploy_runs() {
+        let srv = start("deploy:*").await;
+        let lock = DeployLock::try_acquire(&srv.state.paths).unwrap().unwrap();
+        let body = format!(r#"{{"service":"app","size":5,"sha256":"{}"}}"#, "a".repeat(64));
+        let (status, text) = raw(srv.addr, &signed(&srv, "POST", "/v1/deploy-tickets", &body, "2.3.4.5")).await;
+        assert_eq!(status, 409, "{text}");
+        drop(lock);
+        srv.ticket("app", 5, &"a".repeat(64), "2.3.4.5").await;
     }
 
     /// Step 7 of the deploy flow: a ticket for one service cannot deploy another,

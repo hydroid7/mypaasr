@@ -171,6 +171,8 @@ the signature in `X-Mypaas-Key`, `X-Mypaas-Time`, `X-Mypaas-Nonce` and
 2. A signed `POST /v1/deploy-tickets` sends `{service, size, sha256}`. The
    server checks the signature, the nonce, the scope `deploy:<service>`, the
    size against `max_upload`, the free disk space and the cap on open tickets.
+   While a deploy runs it answers `409 busy` and issues no ticket; the client
+   asks again every 2 to 3 seconds.
 3. The server returns a ticket: 256 random bits, valid for 60 seconds, usable
    once, bound to the key, the service, the size and the hash. Tickets live in
    memory only, and the server stores only the SHA-256 of each token.
@@ -194,7 +196,9 @@ The client talks HTTP/2 to Traefik. HTTP/2 is full duplex, so when the daemon
 refuses an upload from its headers (`409 busy`, an expired ticket), the answer
 arrives at once and the client stops sending. Over HTTP/1.1, Traefik passes
 such an answer on only after the client has sent the whole body. The daemon
-never reads that body either way.
+never reads the body of an unauthenticated upload. For `409 busy`, whose sender
+holds a valid ticket, it discards what still arrives for at most 5 seconds:
+closing the connection under Traefik's write made Traefik answer `502` instead.
 
 ## The API
 
@@ -267,10 +271,12 @@ well, because clients may connect over the announced link-local address (see
 
 **Other guards**
 
-- At most 4 open tickets, at most 2 per key; more get `429`.
+- At most 4 open tickets, at most 2 per key; more get `409 busy`, so the
+  client waits.
 - One deploy, rollback or removal at a time, across the daemon and
-  `mypaas server deploy`. Another upload gets `409 busy` at once, its ticket
-  stays valid, and no connection waits in a queue.
+  `mypaas server deploy`. Another ticket request or upload gets
+  `409 busy` at once. The ticket of a refused upload stays valid, and no
+  connection waits in a queue.
 - `tmp/` is emptied after every deploy, after a failure and at daemon start.
 
 **Upload limits** (all in `[limits]` of `config.toml`)
@@ -762,7 +768,7 @@ name when the server runs `plain_admin` (see [LAN mode](#lan-mode)).
 
 | Command | Scope | What it does |
 | --- | --- | --- |
-| `push [PATH]` | `deploy` | Pack, upload with a progress bar, build and deploy; streams the log. Retries on `409 busy` while the ticket is valid. `--dry-run` lists files and sizes. |
+| `push [PATH]` | `deploy` | Pack, upload with a progress bar, build and deploy; streams the log. On `409 busy`, waits until the server is free, without a time limit. `--dry-run` lists files and sizes. |
 | `ls` | `read` | One row per service: replicas, health, age, requests in the last hour, CPU, memory, URLs |
 | `status <service>` | `read` | Containers, URLs, networks, volumes, env names, last and previous deploy |
 | `logs <service>` | `logs` | `-f`, `--tail N`, `--since 10m`, `--container N`, merged across replicas |
@@ -898,8 +904,9 @@ Each entry: what was decided, and why.
   container counts as ready only once it answers.
 - **Prune only our own objects.** Only images and containers labelled
   `mypaas.service` are ever removed, never other things on the host.
-- **One deploy at a time, no queue.** A second upload gets `409` at once and
-  the client retries; no connection is held open waiting.
+- **One deploy at a time, no queue.** A second push gets `409` at once and
+  the client waits by polling the ticket request, so it uploads nothing until
+  the server is free; no connection is held open waiting.
 
 **Operations**
 

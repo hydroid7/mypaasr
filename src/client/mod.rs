@@ -24,10 +24,9 @@ use crate::spec::{is_valid_host, parse_dockerfile};
 
 /// Above this the client warns; the server's `max_upload` is the actual limit.
 const WARN_UPLOAD: u64 = 50 << 20;
-/// How long `push` keeps retrying while the server is busy with another deploy.
-/// Below the ticket's 60 seconds, so the ticket is still valid on the last try.
-const BUSY_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(45);
-const BUSY_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a ticket is used for uploads: below its 60 seconds, so it is still
+/// valid when the upload reaches the server.
+const TICKET_USE_FOR: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// An error with a specific exit code; see the design document.
 #[derive(Debug)]
@@ -643,31 +642,55 @@ pub async fn push(remote: Option<&str>, path: &Path, dry_run: bool, out: Output)
         eprintln!("pushing {} ({} files, {})", spec.service, p.files.len(), human(p.size));
     }
 
-    let req = TicketRequest { service: spec.service.clone(), size: p.size, sha256: p.sha256.clone() };
+    // Waits until the server is free for as long as that takes. A busy server
+    // gives out no ticket, so waiting costs one small request per poll. Another
+    // push may still start between ticket and upload: then the ticket stays
+    // valid and is used again, or replaced once it is old.
+    let req = serde_json::to_vec(&TicketRequest { service: spec.service.clone(), size: p.size, sha256: p.sha256.clone() })?;
+    let mut held: Option<(String, std::time::Instant)> = None;
+    let mut waiting = false;
+    loop {
+        held = held.filter(|(_, issued)| issued.elapsed() < TICKET_USE_FOR);
+        let ticket = match &held {
+            Some((t, _)) => Some(t.clone()),
+            None => request_ticket(&api, &req, p).await?,
+        };
+        if let Some(ticket) = ticket {
+            if held.is_none() {
+                held = Some((ticket.clone(), std::time::Instant::now()));
+            }
+            let resp = upload(&api, &bundle.path, p.size, &ticket, out).await?;
+            if resp.status() != reqwest::StatusCode::CONFLICT {
+                return follow_progress(check_status(resp).await?, out).await;
+            }
+            if !out.quiet && !out.json && std::io::stderr().is_terminal() {
+                eprintln!();
+            }
+        }
+        if !waiting && !out.quiet && !out.json {
+            eprintln!("another deploy is running; waiting for it to finish");
+        }
+        waiting = true;
+        // Spread out, so that waiting clients do not all ask at the same moment.
+        tokio::time::sleep(std::time::Duration::from_millis(2000 + u64::from(rand::random::<u16>() % 1000))).await;
+    }
+}
+
+/// A ticket for the bundle, or `None` while the server is busy.
+async fn request_ticket(api: &Api, req: &[u8], p: &Packed) -> Result<Option<String>> {
     let resp = api
-        .send_signed(reqwest::Method::POST, "/v1/deploy-tickets", serde_json::to_vec(&req)?)
+        .send_signed(reqwest::Method::POST, "/v1/deploy-tickets", req.to_vec())
         .await
         .with_context(|| format!("cannot reach {}", api.base))?;
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Ok(None);
+    }
     if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
         // The server's max_upload decides; show what makes the bundle big.
         print_largest(p);
     }
     let ticket: TicketResponse = check_status(resp).await?.json().await.context("invalid ticket response")?;
-    let issued = std::time::Instant::now();
-
-    // The server keeps the ticket valid while it is busy, so a 409 is retried.
-    loop {
-        let resp = upload(&api, &bundle.path, p.size, &ticket.ticket, out).await?;
-        if resp.status() == reqwest::StatusCode::CONFLICT && issued.elapsed() + BUSY_RETRY_EVERY < BUSY_RETRY_FOR {
-            if !out.quiet && !out.json {
-                eprintln!("the server is busy with another deploy; retrying in {}s", BUSY_RETRY_EVERY.as_secs());
-            }
-            tokio::time::sleep(BUSY_RETRY_EVERY).await;
-            continue;
-        }
-        let resp = check_status(resp).await?;
-        return follow_progress(resp, out).await;
-    }
+    Ok(Some(ticket.ticket))
 }
 
 /// One `PUT /v1/deploy` with a progress bar on a terminal.

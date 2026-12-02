@@ -97,8 +97,8 @@ mypaas -r paas.example.com push .          # or a Dockerfile path: push Dockerfi
 - A remote on a `.local` name (LAN mode with `plain_admin`, see the README)
   is reachable only from a runner on the same network as the server. Hosted
   runners are not, so CI should use the public admin domain.
-- If another deploy is running, `push` waits and retries for up to about 45
-  seconds, then gives up with exit code 1.
+- If another deploy is running, `push` waits until it has finished. It sets no
+  limit of its own; use the job's timeout.
 - `--json` prints one JSON object per line instead of text. `-q` prints only
   errors and the result.
 
@@ -107,7 +107,7 @@ mypaas -r paas.example.com push .          # or a Dockerfile path: push Dockerfi
 | Code | Meaning | Typical cause |
 | --- | --- | --- |
 | `0` | Deployed | |
-| `1` | Error | Network, server busy for too long, bundle above the server's `max_upload` |
+| `1` | Error | Network, bundle above the server's `max_upload` |
 | `2` | Usage error | Wrong arguments |
 | `3` | Denied or locked out | Unknown or expired key, missing scope, clock off by more than 30 s |
 | `4` | Deploy failed on the server | Build error, missing secret, container not healthy; the old version keeps running |
@@ -123,7 +123,7 @@ Under Settings → Secrets and variables → Actions:
 
 - add a secret `MYPAAS_PRIVATE_KEY` with the full contents of `ci.key`,
   including the `BEGIN` and `END` lines,
-- add a variable `MYPAAS_VERSION`, for example `0.3.2`.
+- add a variable `MYPAAS_VERSION`, for example `0.3.3`.
 
 ```yaml
 # .github/workflows/deploy.yml
@@ -171,7 +171,7 @@ CI/CD → Variables:
 
 - add `MYPAAS_KEY_FILE`, type **File**, **Protected**, with the contents of
   `ci.key`,
-- add `MYPAAS_VERSION`, for example `0.3.2`.
+- add `MYPAAS_VERSION`, for example `0.3.3`.
 
 ```yaml
 # .gitlab-ci.yml
